@@ -108,6 +108,23 @@ let inflight: Promise<unknown> | null = null;
  * Ensures plans are fresh before a read (billing page). Cheap: only re-syncs
  * when the TTL window has elapsed, and coalesces concurrent callers.
  */
+/**
+ * Why a plan the admin shows is not here yet.
+ *
+ * The remedy differs, and getting it wrong wastes an operator's afternoon.
+ * A PRIVATE plan is excluded from the admin's PUBLIC pricing feed on purpose —
+ * that feed is readable by anyone, and a negotiated price must not be. So a
+ * deployment without SERVICE_API_KEY reads the public feed and can NEVER learn
+ * about a private plan, however many times somebody presses Sync plans.
+ */
+export function planNotSyncedReason(slug: string): string {
+  const base = `No plan with slug "${slug}" exists here yet.`;
+  if (!env.service.apiKey) {
+    return `${base} This deployment reads the admin's public pricing feed, which leaves private plans out by design, so a private plan can never arrive this way. Set SERVICE_API_KEY on this product (matching the admin's PRODUCT_SERVICE_KEY) so the catalog is fetched over the authenticated feed, then run Sync plans.`;
+  }
+  return `${base} It is created in Vhicasar Admin and arrives on the next catalog sync — run Sync plans and try again. If it still does not appear, check that it is active in the admin.`;
+}
+
 export async function ensureFreshPlans(): Promise<void> {
   if (!env.adminCatalog.enabled) return;
   if (Date.now() - lastSyncAt < READ_TTL_MS) return;

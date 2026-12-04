@@ -6,7 +6,8 @@ vi.mock('../../src/infrastructure/payments', () => ({
 }));
 
 import { prismaUnscoped, disconnectDatabase } from '../../src/infrastructure/database/prisma';
-import { syncPlansFromAdmin } from '../../src/application/billing/plan-sync';
+import { planNotSyncedReason, syncPlansFromAdmin } from '../../src/application/billing/plan-sync';
+import { planAudienceService } from '../../src/application/billing/plan-audience.service';
 import { HAS_TEST_DB, resetDb } from './helpers';
 
 /**
@@ -118,6 +119,30 @@ describe.skipIf(!HAS_TEST_DB)('plan sync: capabilities and limits', () => {
     serveCatalog([basePlan({ limits: { users: 3 } })]);
     await syncPlansFromAdmin();
     expect((await prismaUnscoped.plan.findUnique({ where: { slug: 'growth' } }))?.maxProducts).toBe(50);
+  });
+
+  /*
+   * The diagnosis an operator is given when a plan the admin shows is absent
+   * here. A private plan is left out of the admin's PUBLIC feed deliberately,
+   * so "press Sync plans" is the wrong advice for a deployment reading that
+   * feed — it can never work, and saying so saves an afternoon.
+   */
+  it('says a private plan cannot arrive at all without the authenticated feed', async () => {
+    const reason = planNotSyncedReason('custom-starter');
+    expect(reason).toContain('custom-starter');
+    if (process.env.SERVICE_API_KEY) {
+      expect(reason).toContain('Sync plans');
+    } else {
+      expect(reason).toContain('SERVICE_API_KEY');
+      expect(reason).toContain('private plans out by design');
+    }
+  });
+
+  it('refuses an unsynced plan with that diagnosis, not a bare not-found', async () => {
+    await expect(planAudienceService.list('never-synced'))
+      .rejects.toMatchObject({ code: 'PLAN_NOT_SYNCED', statusCode: 409 });
+    await expect(planAudienceService.list('never-synced'))
+      .rejects.toThrow(/never-synced/);
   });
 
   it('carries a private plan’s visibility through', async () => {

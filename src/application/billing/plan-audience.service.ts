@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { prismaUnscoped } from '../../infrastructure/database/prisma';
 import { logger } from '../../shared/logger';
 import { AppError } from '../../shared/errors';
+import { planNotSyncedReason } from './plan-sync';
 
 /**
  * Who may see a PRIVATE plan.
@@ -60,7 +61,7 @@ async function planOrThrow(slug: string) {
     throw new AppError(
       'PLAN_NOT_SYNCED',
       409,
-      `No plan with slug "${slug}" exists here yet. It is created in Vhicasar Admin and arrives on the next catalog sync — run Sync plans and try again.`,
+      planNotSyncedReason(slug),
     );
   }
   return plan;

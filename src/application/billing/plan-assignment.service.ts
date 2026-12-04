@@ -3,6 +3,7 @@ import { prismaUnscoped } from '../../infrastructure/database/prisma';
 import { logger } from '../../shared/logger';
 import { AppError, NotFoundError } from '../../shared/errors';
 import { billingService } from './billing.service';
+import { planNotSyncedReason } from './plan-sync';
 
 /**
  * Putting a business on a plan, by decision rather than by checkout.
@@ -58,7 +59,7 @@ export const planAssignmentService = {
       throw new AppError(
         'PLAN_NOT_SYNCED',
         409,
-        `No plan with slug "${dto.planSlug}" exists here yet. It is created in Vhicasar Admin and arrives on the next catalog sync — run Sync plans and try again.`,
+        planNotSyncedReason(dto.planSlug),
       );
     }
     if (!plan.isActive) {
