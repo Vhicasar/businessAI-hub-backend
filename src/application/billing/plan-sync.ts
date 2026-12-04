@@ -2,7 +2,7 @@ import type { Prisma } from '@prisma/client';
 import { prismaUnscoped } from '../../infrastructure/database/prisma';
 import { env } from '../../shared/config/env';
 import { logger } from '../../shared/logger';
-import { PLAN_CATALOG, type FeatureKey } from '../../shared/plans';
+import { FEATURE_KEYS, PLAN_CATALOG, type FeatureKey } from '../../shared/plans';
 import { toPriceBook } from '../../shared/billing-currency';
 import { createVersion, sameTerms, termsOfPlan, termsOfVersion } from './plan-versions';
 
@@ -26,7 +26,20 @@ interface AdminPlan {
   currency: string;
   /** Per-currency price book: { "USD": { "monthly": 9, "yearly": 86 } }. */
   prices?: unknown;
+  /**
+   * Marketing bullets for the pricing page ("3 users", "1,000 AI
+   * responses/month"). NOT feature-gate keys — see `capabilities`, which is
+   * the functional list. Conflating the two would hand `inbox` to nobody and
+   * "3 users" to the gate.
+   */
   features: string[];
+  /**
+   * The functional feature keys an administrator ticked for this plan. Absent
+   * or empty means "the admin has not decided", and the local catalog by slug
+   * is used instead, so an admin that has never visited the screen cannot
+   * silently strip every customer's entitlements.
+   */
+  capabilities?: string[];
   limits: Record<string, number | null> | null;
   isPublic: boolean;
   /**
@@ -39,6 +52,33 @@ interface AdminPlan {
 }
 
 const FEATURE_KEYS_BY_SLUG = new Map<string, FeatureKey[]>(PLAN_CATALOG.map((p) => [p.slug, p.features]));
+const VALID_FEATURE_KEYS = new Set<string>(FEATURE_KEYS);
+
+/**
+ * The feature keys this plan should unlock, or null for "leave them alone".
+ *
+ * An administrator's ticked list wins when there is one — that is the whole
+ * point of the screen. Unknown keys are dropped rather than trusted: a typo
+ * or a key from a newer deployment must not become an entitlement, and must
+ * not fail the sync either.
+ *
+ * With nothing ticked we fall back to the local catalog for a slug we know,
+ * and otherwise return null so the plan's existing keys stand. That matters
+ * for a privately negotiated plan: it has no entry in PLAN_CATALOG, and
+ * writing `[]` for it would leave the business paying for a plan that unlocks
+ * nothing.
+ */
+function featuresFor(p: AdminPlan): FeatureKey[] | null {
+  if (Array.isArray(p.capabilities) && p.capabilities.length > 0) {
+    const chosen = p.capabilities.filter((k): k is FeatureKey => VALID_FEATURE_KEYS.has(k));
+    const unknown = p.capabilities.filter((k) => !VALID_FEATURE_KEYS.has(k));
+    if (unknown.length > 0) {
+      logger.warn({ plan: p.slug, unknown }, 'Admin plan lists feature keys this deployment does not have — ignored');
+    }
+    if (chosen.length > 0) return chosen;
+  }
+  return FEATURE_KEYS_BY_SLUG.get(p.slug) ?? null;
+}
 
 /**
  * Functional feature keys are code-owned, so reconcile them even when the
@@ -113,7 +153,7 @@ export async function syncPlansFromAdmin(): Promise<{ synced: number } | null> {
 
   for (const p of plans) {
     const limits = p.limits ?? {};
-    const featureKeys = FEATURE_KEYS_BY_SLUG.get(p.slug);
+    const featureKeys = featuresFor(p);
     const commercial = {
       name: p.name,
       description: p.description ?? null,
@@ -129,6 +169,16 @@ export async function syncPlansFromAdmin(): Promise<{ synced: number } | null> {
       maxContacts: num(limits.contacts),
       maxMarketingReach: num(limits.marketingReach),
       aiCreditsMonthly: num(limits.aiCredits),
+      /*
+       * Products and branches are written ONLY when the admin names them.
+       *
+       * `num(undefined)` is null, which means unlimited — so syncing these
+       * unconditionally would quietly lift the caps on every plan whose admin
+       * limits predate these keys, which is the opposite of what a limit is
+       * for. Absent stays absent and whatever the plan row has stands.
+       */
+      ...(limits.products !== undefined ? { maxProducts: num(limits.products) } : {}),
+      ...(limits.branches !== undefined ? { maxBranches: num(limits.branches) } : {}),
       isPublic: p.isPublic,
       // Only written when the admin actually said so (see AdminPlan.visibility).
       ...(p.visibility ? { visibility: p.visibility } : {}),
@@ -139,7 +189,13 @@ export async function syncPlansFromAdmin(): Promise<{ synced: number } | null> {
       where: { slug: p.slug },
       // Keep functional feature keys; only refresh them for slugs we know.
       update: featureKeys ? { ...commercial, features: featureKeys } : commercial,
-      create: { slug: p.slug, ...commercial, maxBranches: null, maxProducts: null, features: featureKeys ?? [] },
+      create: {
+        slug: p.slug,
+        maxBranches: null,
+        maxProducts: null,
+        ...commercial,
+        features: featureKeys ?? [],
+      },
     });
 
     /*

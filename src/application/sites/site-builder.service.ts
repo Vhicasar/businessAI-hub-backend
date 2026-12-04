@@ -35,6 +35,11 @@ const orgId = () => {
 
 /** The entitlement an explicit subdomain grant carries, however it was obtained. */
 const SUBDOMAIN_FEATURE = 'website_subdomain';
+/**
+ * The plan capability for taking a site live, set per plan in Vhicasar Admin.
+ * Distinct from SUBDOMAIN_FEATURE above, which is the separately bought add-on.
+ */
+const PUBLISH_FEATURE = 'website_publish';
 
 /**
  * Whether this business may publish a website to a platform subdomain.
@@ -79,12 +84,34 @@ async function requireWebsiteAi(what: string): Promise<void> {
   );
 }
 
+/**
+ * Whether this workspace may take a website live.
+ *
+ * The plan question is asked here rather than as route middleware, because
+ * the plan is only one of three ways to earn it and a middleware would
+ * answer before the other two were consulted.
+ *
+ * Order matters, and so does the fallback:
+ *
+ *  1. The plan explicitly includes `website_publish` — the capability an
+ *     administrator ticks in Vhicasar Admin. This is what makes publishing
+ *     an upgrade: a paid plan without the tick is refused.
+ *  2. The plan says nothing about its features at all. Then nobody has
+ *     configured this, and refusing would take publishing away from paying
+ *     businesses because of a setting that did not exist yesterday — so the
+ *     old rule stands and any paid plan publishes.
+ *  3. The Website Subdomain add-on, bought separately.
+ *  4. The platform-wide free-plan toggle.
+ */
 async function subdomainPublishingAllowed(organizationId: string): Promise<
   { allowed: true; via: 'plan' | 'entitlement' | 'platform' } | { allowed: false }
 > {
   const entitlements = await resolveEntitlements(organizationId);
-  // A paying workspace publishes as part of its plan.
-  if (isPaidPlan(entitlements)) return { allowed: true, via: 'plan' };
+  if (entitlements.features.has(PUBLISH_FEATURE)) return { allowed: true, via: 'plan' };
+  // An unconfigured plan keeps the pre-capability rule. See (2) above.
+  if (entitlements.features.size === 0 && isPaidPlan(entitlements)) {
+    return { allowed: true, via: 'plan' };
+  }
   // An explicit grant still counts, however it was obtained — a free-plan
   // workspace that bought the Website Subdomain add-on has paid for exactly
   // this and must not be told to subscribe.

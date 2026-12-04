@@ -94,6 +94,20 @@ sitesRoutes.post('/:siteId/versions/:versionId/restore', requirePermission('mark
   res.json({ success: true, data: await siteBuilderService.restore(req.params.siteId as string, req.params.versionId as string) });
 }));
 
+/*
+ * Going live is the gated step, not building.
+ *
+ * Creating, editing and previewing a site stay open on every plan so a
+ * business can see what it would get. Unpublishing is not gated either — a
+ * business must always be able to take its own site down.
+ *
+ * The gate itself is NOT a middleware here. `siteBuilderService.publish`
+ * asks `subdomainPublishingAllowed`, which weighs the plan's capability
+ * alongside the Website Subdomain add-on and the platform's free-plan
+ * toggle. A `requireFeature` on this route would run first and refuse a
+ * business that had legitimately paid for the add-on, so the question is
+ * answered in that one function and nowhere else.
+ */
 sitesRoutes.post('/:siteId/publish', requirePermission('marketing.update'), validate({ body: z.object({ subdomain: z.string().trim().min(3).max(32) }) }), wrap(async (req, res) => {
   res.json({ success: true, data: await siteBuilderService.publish(req.params.siteId as string, req.body.subdomain) });
 }));

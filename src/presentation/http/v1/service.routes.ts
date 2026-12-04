@@ -10,6 +10,8 @@ import { domainConfigSchema, domainConfigService } from '../../../application/si
 import { migrationSchema, planMigrationService } from '../../../application/billing/plan-migration.service';
 import { newVersionSchema, planVersionAdmin } from '../../../application/billing/plan-version-admin.service';
 import { audienceSchema, planAudienceService } from '../../../application/billing/plan-audience.service';
+import { assignPlanSchema, planAssignmentService } from '../../../application/billing/plan-assignment.service';
+import { FEATURE_KEYS } from '../../../shared/plans';
 import { getActivePaymentProvider } from '../../../infrastructure/payments';
 import { mailer } from '../../../infrastructure/mail/mailer';
 import { platformMonitoringService, platformAdminService, platformChannelService } from '../../../application/monitoring/platform-monitoring.service';
@@ -575,10 +577,14 @@ serviceRoutes.get('/organizations/:id/entitlements', wrap(async (req, res) => {
   if (!organization) throw new NotFoundError('Organization');
   const entitlements = await resolveEntitlements(organizationId);
   const [plans, usage] = await Promise.all([
+    // Private plans included: this list is for an operator choosing what to
+    // put a business on, and a negotiated plan is exactly what they reach for.
+    // `visibility` rides along so the admin can say it is private, and warn
+    // that assigning it also has to grant access to it.
     prismaUnscoped.plan.findMany({
       where: { isActive: true },
       orderBy: { position: 'asc' },
-      select: { id: true, slug: true, name: true },
+      select: { id: true, slug: true, name: true, visibility: true },
     }),
     prismaUnscoped.usageCounter.findMany({
       where: { organizationId, periodStart: entitlements.periodStart, periodEnd: entitlements.periodEnd },
@@ -1439,6 +1445,28 @@ serviceRoutes.put('/plans/:slug/audience',
   validate({ body: audienceSchema }),
   wrap(async (req, res) => {
     res.json({ success: true, data: await planAudienceService.replace(req.params.slug as string, req.body) });
+  }));
+
+/**
+ * The feature keys this deployment can gate on.
+ *
+ * Served so the admin can offer the real list as tick boxes instead of
+ * keeping its own copy that drifts. The keys are code-owned — which plan
+ * includes which is the commercial decision, and that is the admin's.
+ */
+serviceRoutes.get('/plans/feature-keys', wrap(async (_req, res) => {
+  res.json({ success: true, data: { keys: [...FEATURE_KEYS] } });
+}));
+
+/**
+ * Put a business on a plan outright — the negotiated deal, invoiced outside
+ * the product. Writes a real subscription, so their own billing page, history
+ * and entitlements all agree, rather than the expiring entitlement override.
+ */
+serviceRoutes.post('/organizations/:id/plan',
+  validate({ body: assignPlanSchema }),
+  wrap(async (req, res) => {
+    res.json({ success: true, data: await planAssignmentService.assign(req.params.id as string, req.body) });
   }));
 
 /** Cut a new version. Existing subscribers are untouched by this alone. */

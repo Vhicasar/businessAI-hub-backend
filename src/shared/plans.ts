@@ -26,6 +26,20 @@ export const FEATURE_KEYS = [
   'pos',
   'api', // API access
   'webhooks',
+  /**
+   * Taking a website live.
+   *
+   * Building and previewing a site is deliberately NOT gated — a business
+   * should be able to see what they would be buying. Only `publish` is, so
+   * the paywall sits at the point of going live rather than at the point of
+   * trying the builder.
+   *
+   * Absent from Starter on purpose, and that is not a change: Starter is the
+   * free plan (FREE_PLAN_SLUG), which could never publish. The gate is read
+   * in `subdomainPublishingAllowed`, which still honours the Website
+   * Subdomain add-on and the platform's free-plan toggle.
+   */
+  'website_publish',
   'realestate',
   'employees',
   'audit',
@@ -97,7 +111,7 @@ export const PLAN_CATALOG: PlanSeed[] = [
     aiCreditsMonthly: 3_000,
     features: [
       'inbox', 'ai_support', 'ai_sales', 'ai_insights', 'crm', 'catalog', 'orders', 'invoices',
-      'marketing', 'analytics', 'knowledge_base', 'team', 'loyalty', 'pos',
+      'marketing', 'analytics', 'knowledge_base', 'team', 'loyalty', 'pos', 'website_publish',
     ],
     isPublic: true,
     position: 2,
@@ -119,7 +133,7 @@ export const PLAN_CATALOG: PlanSeed[] = [
     features: [
       'inbox', 'ai_support', 'ai_sales', 'ai_insights', 'crm', 'catalog', 'orders', 'invoices',
       'inventory', 'marketing', 'automations', 'analytics', 'knowledge_base',
-      'team', 'loyalty', 'pos', 'api', 'webhooks',
+      'team', 'loyalty', 'pos', 'api', 'webhooks', 'website_publish',
     ],
     isPublic: true,
     position: 3,
