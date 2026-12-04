@@ -16,8 +16,22 @@ import { TENANT_MODELS } from './tenant-models.generated';
 const READ_OPS = new Set(['findFirst', 'findFirstOrThrow', 'findMany', 'count', 'aggregate', 'groupBy']);
 const WRITE_WHERE_OPS = new Set(['updateMany', 'deleteMany']);
 const CREATE_OPS = new Set(['create', 'createMany']);
-// Ops keyed by a unique input — Prisma rejects AND-wrapping there, so tenant
-// ownership is validated on the result instead.
+/*
+ * Ops keyed by a unique input.
+ *
+ * These used to run first and have their RESULT inspected, because older
+ * Prisma rejected extra filters beside a unique key. That made the guarantee
+ * worthless for writes: a cross-tenant `update` changed the row and a
+ * `delete` removed it, and only then was an error thrown — the damage was
+ * already committed and the error was false assurance.
+ *
+ * Prisma 5's extended where-unique allows ordinary scalar filters alongside
+ * the unique key, so the tenant is now ANDed into `where` and the DATABASE
+ * refuses the write atomically. No row matches, nothing is mutated, and
+ * Prisma raises P2025, which the error handler already answers as 404 — the
+ * honest response for a record you do not own, and one that does not confirm
+ * the row exists under someone else the way the old error did.
+ */
 const UNIQUE_OPS = new Set(['findUnique', 'findUniqueOrThrow', 'update', 'delete', 'upsert']);
 
 function currentOrgId(): string | undefined {
@@ -84,21 +98,20 @@ export const prisma = base.$extends({
             }
           }
         } else if (UNIQUE_OPS.has(operation)) {
-          const result = await query(args);
-          if (
-            result &&
-            typeof result === 'object' &&
-            'organizationId' in (result as Record<string, unknown>) &&
-            (result as Record<string, unknown>).organizationId !== orgId
-          ) {
-            if (operation === 'findUnique') return null; // behave as "not found"
-            logger.error(
-              { model, operation },
-              'Tenant isolation violation detected on unique-keyed operation'
-            );
-            throw new Error('Cross-tenant access denied');
+          // The tenant becomes part of the match, so a row owned by someone
+          // else simply is not found — for reads and writes alike.
+          a.where = { ...((a.where as Record<string, unknown>) ?? {}), organizationId: orgId };
+
+          // An upsert that finds nothing goes on to create, so the new row has
+          // to be stamped too or it would be created unowned.
+          if (operation === 'upsert') {
+            const create = (a.create ?? {}) as Record<string, unknown>;
+            if (create.organizationId === undefined && create.organization === undefined) {
+              create.organizationId = orgId;
+            }
+            a.create = create;
           }
-          return result;
+          return query(args);
         }
         return query(args);
       },

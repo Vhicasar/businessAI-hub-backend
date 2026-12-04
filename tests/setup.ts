@@ -16,6 +16,19 @@ process.env.AI_PROVIDER ??= 'none';
 process.env.SMTP_HOST ??= '';
 process.env.INSTAGRAM_APP_ID ??= 'test-instagram-app';
 process.env.INSTAGRAM_APP_SECRET ??= 'test-instagram-secret';
+/*
+ * The Meta app the WhatsApp and Messenger OAuth flows are built on.
+ *
+ * Without these `metaConfigured()` is false, so `authorizationUrl` throws
+ * CHANNEL_OAUTH_UNAVAILABLE and every test of the Embedded Signup redirect
+ * fails before it can assert anything about the URL.
+ *
+ * META_WHATSAPP_CONFIG_ID is deliberately NOT set here: the redirect tests set
+ * and unset it per case, and one of them asserts the behaviour when there is
+ * no Embedded Signup configuration at all.
+ */
+process.env.META_APP_ID ??= 'test-meta-app';
+process.env.META_APP_SECRET ??= 'test-meta-secret';
 
 if (process.env.TEST_DATABASE_URL) {
   process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;

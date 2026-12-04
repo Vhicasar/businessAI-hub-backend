@@ -24,7 +24,16 @@ interface JobCtx {
 function runInTenant<T>(prefix: string, jobId: string | undefined, ctx: JobCtx, fn: () => Promise<T>): Promise<T> {
   return requestContext.run(
     { requestId: `${prefix}-${jobId ?? 'job'}`, organizationId: ctx.organizationId, userId: ctx.userId },
-    fn,
+    // `async () => await fn()`, not a bare `fn`. Prisma promises are lazy, so
+    // handing `fn`'s promise back out of `run` unawaited would let the query —
+    // and the tenant extension's hook — execute after the AsyncLocalStorage
+    // context had already unwound, silently running the job UNSCOPED.
+    //
+    // Every current caller passes an async function, whose body starts inside
+    // the context, so this changes nothing today. It is here so that a caller
+    // who one day passes `() => prisma.thing.findMany()` does not quietly read
+    // across every tenant, with nothing failing to show it.
+    async () => await fn(),
   );
 }
 

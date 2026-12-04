@@ -16,10 +16,25 @@ export async function resetDb(): Promise<void> {
   }
 }
 
-/** Runs a function inside a tenant-bound request context. */
+/**
+ * Runs a function inside a tenant-bound request context.
+ *
+ * The `async () => await fn()` is load-bearing, not decoration. Prisma's client
+ * methods return a LAZY promise: nothing executes, and the tenant extension's
+ * hook does not run, until something calls `.then()` on it. Returning `fn()`
+ * straight out of `requestContext.run` meant that `.then()` happened after
+ * `run` had already returned — outside the AsyncLocalStorage context — so
+ * `currentOrgId()` saw `undefined` and every query ran UNSCOPED.
+ *
+ * That is why `asTenant(org, () => prisma.customer.findMany())` used to return
+ * every tenant's rows and the isolation tests failed: the extension was
+ * correct all along, the context just was not there when it looked.
+ *
+ * Awaiting inside keeps the continuation within the context.
+ */
 export function asTenant<T>(organizationId: string, fn: () => Promise<T>): Promise<T> {
   const ctx: RequestContext = { requestId: randomUUID(), organizationId };
-  return requestContext.run(ctx, fn);
+  return requestContext.run(ctx, async () => await fn());
 }
 
 /** Minimal org + owner user fixture (bypasses HTTP/auth for speed). */
@@ -45,6 +60,24 @@ export async function createOrgFixture(name: string) {
 }
 
 export async function createCommerceFixture(organizationId: string) {
+  /*
+   * Price the variant in the organisation's OWN currency.
+   *
+   * ProductVariant.currency defaults to USD and Organization.currency to NGN,
+   * so a variant created without one was priced in a currency the business
+   * does not trade in. The order path then converted the catalog price at a
+   * LIVE exchange rate, which made a "2 × 50" order total come out as
+   * 136,617.32 and move with the market — the totals assertions could never
+   * pass, and the suite made an outbound FX call to fail.
+   *
+   * A business listing prices in its own currency is also simply what real
+   * data looks like; orders.service short-circuits the conversion when the
+   * two agree.
+   */
+  const org = await prismaUnscoped.organization.findUniqueOrThrow({
+    where: { id: organizationId },
+    select: { currency: true },
+  });
   const customer = await prismaUnscoped.customer.create({
     data: { organizationId, firstName: 'Test', lastName: 'Customer', email: `c-${randomUUID().slice(0, 8)}@test.local` },
   });
@@ -62,6 +95,7 @@ export async function createCommerceFixture(organizationId: string) {
           organizationId,
           sku: `SKU-${randomUUID().slice(0, 8)}`,
           price: 50,
+          currency: org.currency,
           isDefault: true,
         },
       },

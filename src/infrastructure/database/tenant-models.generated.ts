@@ -104,6 +104,8 @@ export const TENANT_MODELS: ReadonlySet<string> = new Set([
   'LeaveType',
   'LeaveBalance',
   'LeaveRequest',
+  'PlanAudience',
+  'SubscriptionHistory',
   'Subscription',
   'UsageCounter',
   'AddOnPurchase',

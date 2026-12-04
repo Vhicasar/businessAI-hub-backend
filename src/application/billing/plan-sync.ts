@@ -29,6 +29,12 @@ interface AdminPlan {
   features: string[];
   limits: Record<string, number | null> | null;
   isPublic: boolean;
+  /**
+   * Absent on an older admin, which only ever served public plans — so an
+   * absent value must leave the local column alone rather than resetting a
+   * plan somebody deliberately made private.
+   */
+  visibility?: 'PUBLIC' | 'PRIVATE';
   position: number;
 }
 
@@ -79,10 +85,23 @@ export async function syncPlansFromAdmin(): Promise<{ synced: number } | null> {
   if (!env.adminCatalog.enabled) return null;
   lastSyncAt = Date.now(); // open the freshness window even if the fetch fails
 
-  const url = `${env.adminCatalog.apiUrl}/api/v1/public/${env.adminCatalog.tenantSlug}/pricing`;
+  /*
+   * Private plans are deliberately absent from the admin's PUBLIC pricing feed
+   * — a negotiated price should not be readable by anyone who fetches the
+   * marketing site's data. They are served only on the service feed, behind
+   * the shared key, so use that whenever this deployment has the key.
+   *
+   * Without a key we fall back to the public feed and simply never learn about
+   * private plans. That is safe: the sync only upserts, so a private plan row
+   * already here is left as it is rather than deactivated.
+   */
+  const authed = Boolean(env.service.apiKey);
+  const url = authed
+    ? `${env.adminCatalog.apiUrl}/api/v1/service/${env.adminCatalog.tenantSlug}/pricing`
+    : `${env.adminCatalog.apiUrl}/api/v1/public/${env.adminCatalog.tenantSlug}/pricing`;
   let plans: AdminPlan[];
   try {
-    const res = await fetch(url);
+    const res = await fetch(url, authed ? { headers: { 'x-service-key': env.service.apiKey } } : undefined);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const json = (await res.json()) as { data?: AdminPlan[] };
     if (!Array.isArray(json.data) || json.data.length === 0) throw new Error('empty catalog');
@@ -111,6 +130,8 @@ export async function syncPlansFromAdmin(): Promise<{ synced: number } | null> {
       maxMarketingReach: num(limits.marketingReach),
       aiCreditsMonthly: num(limits.aiCredits),
       isPublic: p.isPublic,
+      // Only written when the admin actually said so (see AdminPlan.visibility).
+      ...(p.visibility ? { visibility: p.visibility } : {}),
       isActive: true,
       position: p.position,
     };

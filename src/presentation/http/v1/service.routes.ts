@@ -9,6 +9,7 @@ import { prismaUnscoped } from '../../../infrastructure/database/prisma';
 import { domainConfigSchema, domainConfigService } from '../../../application/sites/domain-config.service';
 import { migrationSchema, planMigrationService } from '../../../application/billing/plan-migration.service';
 import { newVersionSchema, planVersionAdmin } from '../../../application/billing/plan-version-admin.service';
+import { audienceSchema, planAudienceService } from '../../../application/billing/plan-audience.service';
 import { getActivePaymentProvider } from '../../../infrastructure/payments';
 import { mailer } from '../../../infrastructure/mail/mailer';
 import { platformMonitoringService, platformAdminService, platformChannelService } from '../../../application/monitoring/platform-monitoring.service';
@@ -1422,6 +1423,23 @@ serviceRoutes.get('/plans/:planId/versions', wrap(async (req, res) => {
 serviceRoutes.get('/plans/overview', wrap(async (_req, res) => {
   res.json({ success: true, data: await planVersionAdmin.overview() });
 }));
+
+/**
+ * Which organisations may see a PRIVATE plan.
+ *
+ * Only reachable with the service key, so only the admin can read or change a
+ * negotiated plan's audience — the tenant-facing API has no equivalent.
+ */
+serviceRoutes.get('/plans/:slug/audience', wrap(async (req, res) => {
+  res.json({ success: true, data: await planAudienceService.list(req.params.slug as string) });
+}));
+
+/** Replace the audience with exactly the organisations sent. */
+serviceRoutes.put('/plans/:slug/audience',
+  validate({ body: audienceSchema }),
+  wrap(async (req, res) => {
+    res.json({ success: true, data: await planAudienceService.replace(req.params.slug as string, req.body) });
+  }));
 
 /** Cut a new version. Existing subscribers are untouched by this alone. */
 serviceRoutes.post('/plans/:planId/versions',

@@ -52,11 +52,20 @@ describe.skipIf(!HAS_TEST_DB)('tenant isolation (Prisma extension)', () => {
   });
 
   it('cross-tenant updates by unique key are refused', async () => {
+    /*
+     * P2025, not a "Cross-tenant access denied" error.
+     *
+     * The tenant is now ANDed into `where`, so the database matches no row and
+     * refuses the write outright. The old error was raised only AFTER the
+     * update had been applied, so this test used to see 'Hacked' on the row
+     * below. P2025 also tells an attacker less: it is the same answer they
+     * would get for an id that does not exist at all.
+     */
     await expect(
       asTenant(orgA, () =>
         prisma.customer.update({ where: { id: customerBId }, data: { firstName: 'Hacked' } })
       )
-    ).rejects.toThrow(/Cross-tenant/);
+    ).rejects.toMatchObject({ code: 'P2025' });
     const untouched = await prismaUnscoped.customer.findUnique({ where: { id: customerBId } });
     expect(untouched?.firstName).toBe('Bola');
   });

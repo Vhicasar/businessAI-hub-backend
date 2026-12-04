@@ -811,6 +811,7 @@ model Organization {
   roles           Role[]
   invitations     Invitation[]
   subscriptions   Subscription[]
+  planAudience    PlanAudience[]
   apiKeys         ApiKey[]
   usageCounters   UsageCounter[]
   aiUsageEvents   AiUsageEvent[]
@@ -4404,16 +4405,43 @@ model LeaveRequest {
 // SAAS BILLING & PLATFORM ADMIN
 // ============================================================
 
+enum PlanVisibility {
+  PUBLIC
+  PRIVATE
+}
+
+/// Grants one organisation sight of one PRIVATE plan.
+///
+/// Private plans are negotiated individually, so the grant records who made it
+/// and why: an organisation on a bespoke price should be traceable to a person
+/// and a reason, not appear as an unexplained row.
+model PlanAudience {
+  id             String   @id @default(cuid())
+  planId         String
+  organizationId String
+  /// The admin user id from the Vhicasar Admin, or "service" when granted by
+  /// an automated caller. Not a local user — no local user can grant this.
+  grantedBy      String
+  note           String?
+  grantedAt      DateTime @default(now())
+
+  plan         Plan         @relation(fields: [planId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([planId, organizationId])
+  @@index([organizationId])
+}
+
 model Plan {
-  id                String   @id @default(cuid())
-  name              String   @unique
-  slug              String   @unique
+  id                String         @id @default(cuid())
+  name              String         @unique
+  slug              String         @unique
   description       String?
   /// The plan's base price, in `currency`. Used when `prices` has nothing for
   /// the customer's currency — i.e. today's behaviour, unchanged.
-  priceMonthly      Decimal  @db.Decimal(14, 2)
-  priceYearly       Decimal  @db.Decimal(14, 2)
-  currency          String   @default("USD") @db.Char(3)
+  priceMonthly      Decimal        @db.Decimal(14, 2)
+  priceYearly       Decimal        @db.Decimal(14, 2)
+  currency          String         @default("USD") @db.Char(3)
   /// Per-currency price book, synced from the admin:
   /// { "NGN": { "monthly": 8500, "yearly": 81600 }, "USD": { ... } }
   /// A currency absent here is never charged — we don't convert (see
@@ -4428,15 +4456,27 @@ model Plan {
   maxMarketingReach Int?
   aiCreditsMonthly  Int?
   features          Json // feature keys enabled on this plan
-  isPublic          Boolean  @default(true) // shown on pricing UI (false = custom/contact-sales)
-  isActive          Boolean  @default(true)
-  position          Int      @default(0)
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
+  /// Whether the plan is bought without talking to sales. False means the
+  /// pricing UI shows "Contact sales" instead of a price and `checkout`
+  /// refuses it. This is about HOW it is bought, not WHO can see it — see
+  /// `visibility`, which is the separate question.
+  isPublic          Boolean        @default(true)
+  /// Who may see the plan at all.
+  ///
+  /// PUBLIC: in every organisation's catalogue.
+  /// PRIVATE: only organisations with a `PlanAudience` row for it — a
+  /// negotiated plan, invisible and un-buyable to everyone else. Enforced in
+  /// billingService.listPlans and .checkout, not in the UI.
+  visibility        PlanVisibility @default(PUBLIC)
+  isActive          Boolean        @default(true)
+  position          Int            @default(0)
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
 
   subscriptions Subscription[]
   versions      PlanVersion[]
   migrations    PlanMigration[]
+  audience      PlanAudience[]
 
   /// The version new subscribers get. Null only before the first version is
   /// cut, which the backfill migration does for every existing plan.

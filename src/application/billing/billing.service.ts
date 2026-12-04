@@ -64,6 +64,10 @@ function planDto(p: Plan) {
     features: Array.isArray(p.features) ? (p.features as string[]) : [],
     isPublic: p.isPublic,
     isActive: p.isActive,
+    // Only ever sent for a plan this organisation is allowed to see, so it
+    // tells the UI "this one was negotiated for you" — never that some other
+    // private plan exists.
+    visibility: p.visibility,
     position: p.position,
   };
 }
@@ -108,15 +112,29 @@ function subscriptionDto(s: Subscription & { plan?: Plan }) {
 const ACTIVE_SUBSCRIPTION_STATUSES = ['TRIALING', 'ACTIVE', 'PAST_DUE'] as const;
 
 export const billingService = {
-  /** Public plan catalog (ordered), for the pricing/upgrade UI. */
+  /**
+   * The plan catalog this organisation may see, ordered.
+   *
+   * PUBLIC plans plus any PRIVATE plan granted to this organisation. The
+   * filter is the whole point: a negotiated plan must not appear in anybody
+   * else's upgrade list, and this is a `prismaUnscoped` query, so nothing
+   * scopes it for us.
+   */
   async listPlans() {
     await ensureFreshPlans(); // reflect admin pricing edits on load
+    const orgId = currentOrgId();
     const plans = await prismaUnscoped.plan.findMany({
-      where: { isActive: true },
+      where: {
+        isActive: true,
+        OR: [
+          { visibility: 'PUBLIC' },
+          { visibility: 'PRIVATE', audience: { some: { organizationId: orgId } } },
+        ],
+      },
       orderBy: { position: 'asc' },
     });
     const org = await prismaUnscoped.organization.findUniqueOrThrow({
-      where: { id: currentOrgId() },
+      where: { id: orgId },
       select: { currency: true },
     });
     return Promise.all(plans.map((plan) => preferredPlanDto(plan, org.currency)));
@@ -215,6 +233,21 @@ export const billingService = {
     const orgId = currentOrgId();
     const plan = await prismaUnscoped.plan.findUnique({ where: { slug: dto.planSlug } });
     if (!plan || !plan.isActive) throw new NotFoundError('Plan');
+    /*
+     * A private plan is invisible to an organisation it was not granted to,
+     * and a slug is guessable, so this check is what actually protects a
+     * negotiated price — hiding it from listPlans is not enough.
+     *
+     * It answers 404, not 403, deliberately: a 403 would confirm that a plan
+     * with that slug exists, which is itself the thing being kept private.
+     */
+    if (plan.visibility === 'PRIVATE') {
+      const granted = await prismaUnscoped.planAudience.findUnique({
+        where: { planId_organizationId: { planId: plan.id, organizationId: orgId } },
+        select: { id: true },
+      });
+      if (!granted) throw new NotFoundError('Plan');
+    }
     if (!plan.isPublic) {
       throw new AppError('CONTACT_SALES', 400, 'This plan is custom — please contact sales.');
     }
