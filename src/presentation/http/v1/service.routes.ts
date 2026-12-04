@@ -598,6 +598,19 @@ serviceRoutes.get('/organizations/:id/entitlements', wrap(async (req, res) => {
       planSlug: entitlements.planSlug,
       planName: entitlements.planName,
       status: entitlements.status,
+      /*
+       * Which plan version is answering for this business, because that
+       * decides whether editing the plan reaches them at all.
+       *
+       * A pinned subscription keeps the terms it signed up on until it is
+       * migrated. A null version means the subscription predates versioning
+       * (nothing ever backfilled those) and tracks the plan row live. Without
+       * this on the payload an operator cannot tell the two apart, and
+       * "raising the cap did nothing" has no visible explanation.
+       */
+      planVersion: entitlements.planVersion ?? null,
+      planVersionId: entitlements.planVersionId ?? null,
+      grandfathered: entitlements.grandfathered ?? false,
       limits: entitlements.limits,
       usage,
       periodStart: entitlements.periodStart,
