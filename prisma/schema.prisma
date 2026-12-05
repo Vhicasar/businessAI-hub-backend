@@ -7030,6 +7030,16 @@ model BillOfMaterial {
   warehouseId    String?
   notes          String?   @db.Text
 
+  /// Taken out of circulation for NEW orders, but still readable: an order that
+  /// cites version 3 has to be able to show what version 3 said. Distinct from
+  /// `deletedAt`, which hides the row from every read.
+  archivedAt       DateTime?
+  archivedByUserId String?
+  /// Set when this recipe was superseded by a revision, so the chain of what
+  /// replaced what is navigable without comparing version numbers by hand.
+  /// Mirrors the `currentVersionId` pointer `PlanVersion` uses.
+  replacedByBomId  String?
+
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
   deletedAt DateTime?
@@ -7039,6 +7049,8 @@ model BillOfMaterial {
   items            BillOfMaterialItem[]
   productionPlans  ProductionPlan[]
   productionOrders ProductionOrder[]
+  replacedBy       BillOfMaterial?      @relation("BomRevision", fields: [replacedByBomId], references: [id])
+  replaces         BillOfMaterial[]     @relation("BomRevision")
 
   @@unique([organizationId, bomNumber])
   @@index([organizationId, productId, status])
@@ -7129,6 +7141,22 @@ model ProductionOrder {
   /// ever accepted from an authenticated session, and reprinting rotates it.
   /// Nullable so orders raised before this shipped still open.
   scanToken              String?               @unique
+  /// The recipe version this run was raised against, copied here at creation.
+  /// The requirement itself is frozen onto `ProductionMaterial`; this is so the
+  /// order can still name the recipe it was made to even if the BOM row is one
+  /// day removed, and so a report never has to join to a mutable parent.
+  bomVersion             Int?
+
+  /// Out of the working list, record intact. Separate from `deletedAt` because
+  /// "I have finished with this" and "this should never have existed" are
+  /// different claims, and only the second needs materials returning.
+  archivedAt       DateTime?
+  archivedByUserId String?
+  /// Who removed it and why. Deletion is soft — StockMovement rows reference
+  /// this order, and orphaning them would break the valuation trail — so the
+  /// provenance has to live on the row that stays behind.
+  deletedByUserId  String?
+  deletionReason   String?
 
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
@@ -7148,6 +7176,8 @@ model ProductionOrder {
   @@unique([organizationId, orderNumber])
   @@index([organizationId, status])
   @@index([organizationId, productId])
+  /// The working list: not deleted, not archived, newest first.
+  @@index([organizationId, deletedAt, archivedAt, createdAt])
 }
 
 /// What one production order needs, worked out from its BOM when the order is

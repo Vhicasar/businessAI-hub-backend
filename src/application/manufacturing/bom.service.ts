@@ -3,7 +3,10 @@ import { prisma } from '../../infrastructure/database/prisma';
 import { ConflictError, NotFoundError, ValidationError } from '../../shared/errors';
 import { auditDiff, auditService } from '../audit/audit.service';
 import { currentOrgId } from '../billing/entitlements';
+import { requestContext } from '../../shared/context';
 import { manufacturingSettings } from './settings.service';
+
+const actor = () => requestContext.get()?.userId ?? null;
 
 /**
  * Bills of material — what it takes to make one product.
@@ -17,6 +20,38 @@ import { manufacturingSettings } from './settings.service';
  * version is active per product unless the business has deliberately said
  * otherwise — two active recipes means production picks one arbitrarily, and
  * nobody can tell afterwards which was used.
+ *
+ * ## Why a version row and not a snapshot blob (the decision, written down)
+ *
+ * The obvious alternative was to copy the whole recipe onto each production
+ * order as JSON and let the recipe row stay mutable. That was rejected:
+ *
+ *  - `BillOfMaterial` ALREADY is the version table. It carries `version`,
+ *    incremented per product, with one ACTIVE at a time. Adding a parallel
+ *    `BomVersion` child, or a blob on the order, would be a second answer to a
+ *    question this schema already answers — and two answers drift.
+ *  - The operative content of a recipe, once an order exists, is already
+ *    snapshotted: `productionOrdersService.create` explodes the recipe through
+ *    `requirementsFor()` and writes the scrap-grossed requirement onto
+ *    `ProductionMaterial`. Costing reads that, never the recipe. So a run's
+ *    quantities and costs are already immune to a later edit.
+ *  - What was missing was not storage, it was *immutability*. A recipe nothing
+ *    has been made to is a draft and may be edited freely; the moment a plan or
+ *    an order cites it, it is a historical document. `isLocked` below is that
+ *    line, and `revise` is how you get past it.
+ *
+ * So: edit in place while nothing has used it, cut a new version once something
+ * has. `ProductionOrder.bomVersion` denormalises the version used, so an order
+ * can name its recipe without joining to a row that may yet be archived.
+ *
+ * ## Why editing an active recipe does not simply fail
+ *
+ * It used to. The remedy was "create a new version", which meant retyping every
+ * component into a fresh `POST /boms` — fine for a plant with a process
+ * engineer, absurd for one person who has decided to use less sugar. `update`
+ * now does the versioning itself and says so in the response (`versioned:
+ * true`, plus the id of the recipe it superseded). One call for the solo
+ * operator; a complete, immutable version chain for the auditor.
  */
 
 export const bomItemSchema = z.object({
@@ -47,7 +82,25 @@ export const listBomsSchema = z.object({
   productId: z.string().optional(),
   status: z.enum(['DRAFT', 'ACTIVE', 'ARCHIVED']).optional(),
   search: z.string().trim().max(120).optional(),
+  /**
+   * Archived recipes are out of the working list by default.
+   *
+   * Superseding a recipe archives the version it replaced, so a product edited
+   * a few times would otherwise bury its live recipe under its own history.
+   * Asking for `status=ARCHIVED` explicitly still works — that is the history
+   * screen, and it does not need this flag.
+   */
+  includeArchived: z.coerce.boolean().default(false),
   limit: z.coerce.number().int().min(1).max(100).default(50),
+});
+
+export const archiveBomSchema = z.object({
+  reason: z.string().trim().max(500).nullable().optional(),
+});
+
+/** A revision may change anything an update may, or nothing at all. */
+export const reviseBomSchema = updateBomSchema.extend({
+  reason: z.string().trim().max(500).nullable().optional(),
 });
 
 const bomSelect = {
@@ -56,6 +109,7 @@ const bomSelect = {
   // to be used for, without a second query.
   productId: true,
   outputQuantity: true, notes: true, createdAt: true, updatedAt: true,
+  archivedAt: true, replacedByBomId: true,
   product: { select: { id: true, name: true, unit: true } },
   warehouse: { select: { id: true, name: true, code: true } },
 } as const;
@@ -76,7 +130,11 @@ export const bomService = {
       where: {
         deletedAt: null,
         ...(dto.productId ? { productId: dto.productId } : {}),
-        ...(dto.status ? { status: dto.status } : {}),
+        ...(dto.status
+          ? { status: dto.status }
+          : dto.includeArchived
+            ? {}
+            : { status: { not: 'ARCHIVED' as const } }),
         ...(dto.search
           ? {
               OR: [
@@ -194,17 +252,19 @@ export const bomService = {
   },
 
   /**
-   * Change a draft.
+   * Change a recipe.
    *
-   * An active BOM is not editable: production orders reference it and were
-   * costed against it, so changing it underneath them would rewrite what
-   * already happened. Supersede it with a new version instead.
+   * Edits in place while nothing has been made to it. Once a plan or an order
+   * cites it the recipe is a historical document, so the change is applied to a
+   * NEW version instead and the old one is superseded — see `revise`. Either
+   * way the caller gets back the recipe their change now lives on, and
+   * `versioned` says which of the two happened.
    */
   async update(id: string, dto: z.infer<typeof updateBomSchema>) {
     const before = await prisma.billOfMaterial.findFirst({
       where: { id, deletedAt: null },
       select: {
-        id: true, status: true, bomNumber: true, productId: true,
+        id: true, status: true, bomNumber: true, productId: true, version: true,
         outputQuantity: true, effectiveFrom: true, warehouseId: true, notes: true,
         // Counted, not compared field by field: a recipe's components are
         // replaced wholesale, and "12 components became 9" is the fact an
@@ -213,12 +273,17 @@ export const bomService = {
       },
     });
     if (!before) throw new NotFoundError('Bill of materials');
-    if (before.status !== 'DRAFT') {
-      throw new ValidationError(
-        'Only a draft can be edited. Create a new version to change an active recipe — ' +
-          'production orders already reference this one.',
-      );
+
+    /*
+     * The one thing that decides which of the two paths runs. Read from the
+     * real references rather than from `status`: a DRAFT recipe an order was
+     * raised against is just as historical as an active one, and editing it
+     * in place would rewrite what that order says it was made to.
+     */
+    if (await isLocked(id)) {
+      return this.revise(id, dto);
     }
+
     if (dto.items) await assertComponentsExist(dto.items, before.productId);
 
     const bom = await prisma.$transaction(async (tx) => {
@@ -270,7 +335,162 @@ export const bomService = {
         })
         .catch(() => {});
     }
-    return bom;
+    return { ...bom, versioned: false as const, supersededBomId: null };
+  },
+
+  /**
+   * Supersede a recipe with a new version carrying the given changes.
+   *
+   * The copy is the point: a solo operator changing one ingredient should not
+   * have to retype the other eleven, and an auditor should still be able to
+   * read exactly what the previous version said.
+   *
+   * What the new version inherits, and what it does not:
+   *  - components, batch size, warehouse and notes are copied, then overridden
+   *    by whatever the caller sent;
+   *  - the version number is the product's next, so `v4 replaced v3` reads off
+   *    the numbers without comparing dates;
+   *  - if the source was ACTIVE the new version becomes ACTIVE in its place, so
+   *    production never falls into a gap with no live recipe. If it was not,
+   *    the new one is a DRAFT — reviving an archived recipe is a decision, and
+   *    `activate` is where that decision is made.
+   *
+   * The source is archived rather than deleted, and gains a `replacedByBomId`
+   * pointer, so the orders that cite it stay explicable.
+   */
+  async revise(id: string, dto: z.infer<typeof reviseBomSchema> = {}) {
+    const source = await prisma.billOfMaterial.findFirst({
+      where: { id, deletedAt: null },
+      select: {
+        id: true, bomNumber: true, version: true, status: true, productId: true,
+        outputQuantity: true, effectiveFrom: true, warehouseId: true, notes: true,
+        items: {
+          select: {
+            variantId: true, quantity: true, unit: true, scrapPercent: true, notes: true,
+          },
+        },
+      },
+    });
+    if (!source) throw new NotFoundError('Bill of materials');
+
+    const items = dto.items
+      ? dto.items
+      : source.items.map((item) => ({
+          variantId: item.variantId,
+          quantity: Number(item.quantity),
+          unit: item.unit,
+          scrapPercent: Number(item.scrapPercent),
+          notes: item.notes,
+        }));
+    if (items.length === 0) {
+      throw new ValidationError('A bill of materials needs at least one component.');
+    }
+    await assertComponentsExist(items, source.productId);
+
+    const latest = await prisma.billOfMaterial.findFirst({
+      where: { productId: source.productId },
+      orderBy: { version: 'desc' },
+      select: { version: true },
+    });
+    const version = (latest?.version ?? source.version) + 1;
+    const bomNumber = await nextBomNumber();
+    const goLive = source.status === 'ACTIVE';
+    const settings = goLive ? await manufacturingSettings.get() : null;
+
+    const created = await prisma.$transaction(async (tx) => {
+      const next = await tx.billOfMaterial.create({
+        data: {
+          organizationId: currentOrgId(),
+          bomNumber,
+          productId: source.productId,
+          version,
+          status: goLive ? 'ACTIVE' : 'DRAFT',
+          effectiveFrom:
+            dto.effectiveFrom !== undefined
+              ? dto.effectiveFrom
+              : goLive
+                ? new Date()
+                : null,
+          outputQuantity:
+            dto.outputQuantity !== undefined ? dto.outputQuantity : Number(source.outputQuantity),
+          warehouseId: dto.warehouseId !== undefined ? dto.warehouseId : source.warehouseId,
+          notes: dto.notes !== undefined ? dto.notes : source.notes,
+          items: {
+            create: items.map((item) => ({
+              organizationId: currentOrgId(),
+              variantId: item.variantId,
+              quantity: item.quantity,
+              unit: item.unit ?? null,
+              scrapPercent: item.scrapPercent ?? 0,
+              notes: item.notes ?? null,
+            })),
+          },
+        },
+        select: { ...bomSelect, items: { select: itemSelect } },
+      });
+
+      /*
+       * Stand the old version down INSIDE the transaction.
+       *
+       * Two active versions of one recipe means the next order picks one
+       * arbitrarily and nobody can say afterwards which, so the window in which
+       * both are live must not exist at all — not even for the duration of a
+       * second write. `deactivateOthers` skips the new row by id, and is only
+       * called at all when the business has not opted into several live
+       * recipes per product.
+       */
+      if (goLive && !settings?.allowMultipleActiveBoms) {
+        await deactivateOthers(tx, source.productId, next.id);
+      } else if (source.status !== 'ARCHIVED') {
+        // Already-archived sources keep the timestamp they were archived with —
+        // re-stamping it would claim the archiving happened now.
+        await tx.billOfMaterial.update({
+          where: { id: source.id },
+          data: {
+            status: 'ARCHIVED',
+            archivedAt: new Date(),
+            archivedByUserId: actor(),
+          },
+        });
+      }
+      await tx.billOfMaterial.update({
+        where: { id: source.id },
+        data: { replacedByBomId: next.id },
+      });
+      return next;
+    });
+
+    await auditService
+      .record({
+        action: 'bom.revised',
+        entityType: 'BILL_OF_MATERIAL',
+        entityId: created.id,
+        before: {
+          bomNumber: source.bomNumber,
+          version: source.version,
+          status: source.status,
+          componentCount: source.items.length,
+          outputQuantity: String(source.outputQuantity),
+        },
+        after: {
+          bomNumber,
+          version,
+          status: created.status,
+          componentCount: created.items.length,
+          outputQuantity: String(created.outputQuantity),
+          supersededBomId: source.id,
+        },
+        reason: dto.reason ?? null,
+      })
+      .catch(() => {});
+
+    return {
+      ...created,
+      /** True when the change landed on a new version rather than this row. */
+      versioned: true as const,
+      supersededBomId: source.id,
+      supersededVersion: source.version,
+    };
   },
 
   /**
@@ -315,30 +535,127 @@ export const bomService = {
     return updated;
   },
 
-  async archive(id: string) {
+  /**
+   * Take a recipe out of circulation, keeping the record.
+   *
+   * An archived recipe cannot be chosen for a new order and does not appear in
+   * the recipe list — but it is still readable, still returns its components,
+   * and the orders that cite it still resolve. That last part is the whole
+   * point, and it is why this no longer sets `deletedAt`: it used to, whenever
+   * no order referenced the recipe, which made "archive" mean "make
+   * unreadable" for exactly the recipes a person was most likely to archive by
+   * mistake.
+   *
+   * ### Why in-progress orders do not block this
+   *
+   * They were considered and deliberately allowed. Archiving says "stop using
+   * this for new runs", which is precisely the decision somebody makes while
+   * last month's run is still finishing — and that run cannot be affected,
+   * because its requirement was frozen onto the order when it was raised.
+   * Refusing would block the normal case on work already under way. Instead the
+   * count of live orders comes back in the response and goes into the audit
+   * entry, so the UI can say "3 runs are still using this" and the record shows
+   * that whoever archived it was told.
+   */
+  async archive(id: string, dto: z.infer<typeof archiveBomSchema> = {}) {
     const bom = await prisma.billOfMaterial.findFirst({
       where: { id, deletedAt: null },
-      select: { id: true, status: true, _count: { select: { productionOrders: true } } },
+      select: { id: true, status: true, bomNumber: true, version: true, productId: true },
     });
     if (!bom) throw new NotFoundError('Bill of materials');
+    if (bom.status === 'ARCHIVED') {
+      // Idempotent: archiving twice is the same request arriving twice, not an
+      // error worth showing somebody.
+      return {
+        ...(await this.get(id)),
+        alreadyArchived: true as const,
+        openOrderCount: await openOrderCount(id),
+      };
+    }
 
-    // Kept rather than deleted when production has used it: the orders that
-    // reference it have to stay explicable.
-    const used = bom._count.productionOrders > 0;
+    const openOrders = await openOrderCount(id);
     const updated = await prisma.billOfMaterial.update({
       where: { id },
-      data: used ? { status: 'ARCHIVED' } : { status: 'ARCHIVED', deletedAt: new Date() },
+      data: { status: 'ARCHIVED', archivedAt: new Date(), archivedByUserId: actor() },
       select: bomSelect,
     });
+
     await auditService
       .record({
         action: 'bom.archived',
         entityType: 'BILL_OF_MATERIAL',
         entityId: id,
-        after: { removed: !used, usedByOrders: bom._count.productionOrders },
+        before: { status: bom.status },
+        after: {
+          status: 'ARCHIVED',
+          bomNumber: bom.bomNumber,
+          version: bom.version,
+          /** Recorded so the entry shows the archiver was told. */
+          openOrderCount: openOrders,
+        },
+        reason: dto.reason ?? null,
       })
       .catch(() => {});
-    return { ...updated, removed: !used };
+
+    return {
+      ...updated,
+      alreadyArchived: false as const,
+      /** Runs still citing this recipe. They keep their own frozen requirement. */
+      openOrderCount: openOrders,
+      warning:
+        openOrders > 0
+          ? `${openOrders} production order${openOrders === 1 ? '' : 's'} still use this recipe. ` +
+            'They keep the recipe as it was and will finish normally; it simply cannot be chosen for a new order.'
+          : null,
+    };
+  },
+
+  /**
+   * Put an archived recipe back.
+   *
+   * Comes back as a DRAFT, never straight to ACTIVE. Restoring a record and
+   * deciding what the factory makes tomorrow are different decisions, and
+   * `activate` is where the second one is made — it is also what stands the
+   * current version down, which an unarchive has no business doing silently.
+   *
+   * Refused once the recipe has been superseded: v3 cannot come back while v4
+   * exists and replaced it, because then the history says two different things.
+   * Revise v4 instead.
+   */
+  async unarchive(id: string) {
+    const bom = await prisma.billOfMaterial.findFirst({
+      where: { id, deletedAt: null },
+      select: { id: true, status: true, bomNumber: true, replacedByBomId: true },
+    });
+    if (!bom) throw new NotFoundError('Bill of materials');
+    if (bom.status !== 'ARCHIVED') return this.get(id);
+    if (bom.replacedByBomId) {
+      const successor = await prisma.billOfMaterial.findFirst({
+        where: { id: bom.replacedByBomId },
+        select: { bomNumber: true, version: true },
+      });
+      throw new ConflictError(
+        `${bom.bomNumber} was superseded by ${successor?.bomNumber ?? 'a later version'}` +
+          `${successor ? ` (v${successor.version})` : ''} and cannot be restored. ` +
+          'Revise the current version instead.',
+      );
+    }
+
+    const updated = await prisma.billOfMaterial.update({
+      where: { id },
+      data: { status: 'DRAFT', archivedAt: null, archivedByUserId: null },
+      select: { ...bomSelect, items: { select: itemSelect } },
+    });
+    await auditService
+      .record({
+        action: 'bom.unarchived',
+        entityType: 'BILL_OF_MATERIAL',
+        entityId: id,
+        before: { status: 'ARCHIVED' },
+        after: { status: 'DRAFT', bomNumber: bom.bomNumber },
+      })
+      .catch(() => {});
+    return updated;
   },
 
   /**
@@ -471,8 +788,38 @@ async function deactivateOthers(
       status: 'ACTIVE',
       ...(exceptId ? { id: { not: exceptId } } : {}),
     },
-    data: { status: 'ARCHIVED' },
+    // Stamped, not just flagged: every filter and ordering that hides archived
+    // recipes reads `archivedAt`, so a version stood down by a successor has to
+    // carry the same timestamp one archived by hand does.
+    data: { status: 'ARCHIVED', archivedAt: new Date(), archivedByUserId: actor() },
   } as never);
+}
+
+/**
+ * Has anything been made to this recipe yet?
+ *
+ * The line between "a draft somebody is still writing" and "a historical
+ * document". Read from the real references — plans and orders — rather than
+ * from `status`, because an order raised against a DRAFT recipe pins that
+ * recipe just as firmly as an active one.
+ */
+async function isLocked(bomId: string): Promise<boolean> {
+  const [orders, plans] = await Promise.all([
+    prisma.productionOrder.count({ where: { bomId } }),
+    prisma.productionPlan.count({ where: { bomId } }),
+  ]);
+  return orders > 0 || plans > 0;
+}
+
+/** Runs still citing this recipe that have not finished or been abandoned. */
+async function openOrderCount(bomId: string): Promise<number> {
+  return prisma.productionOrder.count({
+    where: {
+      bomId,
+      deletedAt: null,
+      status: { notIn: ['COMPLETED', 'CANCELLED'] },
+    },
+  });
 }
 
 /**

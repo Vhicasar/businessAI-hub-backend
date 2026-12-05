@@ -11,9 +11,11 @@ import {
   manufacturingSettingsSchema,
 } from '../../../application/manufacturing/settings.service';
 import {
+  archiveBomSchema,
   bomService,
   createBomSchema,
   listBomsSchema,
+  reviseBomSchema,
   updateBomSchema,
 } from '../../../application/manufacturing/bom.service';
 import {
@@ -23,9 +25,12 @@ import {
   updatePlanSchema,
 } from '../../../application/manufacturing/production-planning.service';
 import {
+  archiveProductionOrderSchema,
   createProductionOrderSchema,
+  deleteProductionOrderSchema,
   listProductionOrdersSchema,
   productionOrdersService,
+  returnMaterialsFlag,
   updateProductionOrderSchema,
 } from '../../../application/manufacturing/production-orders.service';
 import {
@@ -149,12 +154,40 @@ manufacturingRoutes.post(
   }),
 );
 
+/**
+ * Change a recipe.
+ *
+ * `bom.update` and nothing stronger, even though this may cut a new version:
+ * the person is editing a recipe, which is what this permission is for.
+ * Versioning is how the system keeps the edit honest, not a separate decision
+ * somebody has to be trusted with. The response carries `versioned` and
+ * `supersededBomId` so the caller knows which recipe their change landed on.
+ */
 manufacturingRoutes.patch(
   '/boms/:id',
   requirePermission('bom.update'),
   validate({ body: updateBomSchema }),
   wrap(async (req, res) => {
     res.json({ success: true, data: await bomService.update(req.params.id as string, req.body) });
+  }),
+);
+
+/**
+ * Cut a new version deliberately, with or without changes.
+ *
+ * `PATCH` already does this when the recipe is locked; this is the explicit
+ * "new version" button — for copying a recipe forward before anything has been
+ * made to it, which a PATCH would quite correctly edit in place instead.
+ */
+manufacturingRoutes.post(
+  '/boms/:id/revise',
+  requirePermission('bom.update'),
+  validate({ body: reviseBomSchema }),
+  wrap(async (req, res) => {
+    res.status(201).json({
+      success: true,
+      data: await bomService.revise(req.params.id as string, req.body),
+    });
   }),
 );
 
@@ -172,11 +205,32 @@ manufacturingRoutes.post(
   }),
 );
 
+/**
+ * Take a recipe out of circulation, keeping it readable.
+ *
+ * `bom.archive`, not `bom.delete`. Archiving is a routine production decision —
+ * we do not make this any more; deleting is a data decision. Granting the first
+ * without the second is the common case in a factory, and was impossible while
+ * they shared a key.
+ */
 manufacturingRoutes.post(
   '/boms/:id/archive',
-  requirePermission('bom.delete'),
+  requirePermission('bom.archive'),
+  validate({ body: archiveBomSchema }),
   wrap(async (req, res) => {
-    res.json({ success: true, data: await bomService.archive(req.params.id as string) });
+    res.json({
+      success: true,
+      data: await bomService.archive(req.params.id as string, req.body),
+    });
+  }),
+);
+
+/** Put an archived recipe back, as a draft. Activating it stays a separate act. */
+manufacturingRoutes.post(
+  '/boms/:id/unarchive',
+  requirePermission('bom.archive'),
+  wrap(async (req, res) => {
+    res.json({ success: true, data: await bomService.unarchive(req.params.id as string) });
   }),
 );
 
@@ -392,6 +446,8 @@ manufacturingRoutes.post(
     body: z.object({
       status: z.enum(['APPROVED', 'READY', 'IN_PROGRESS', 'PAUSED', 'COMPLETED', 'CANCELLED']),
       reason: z.string().trim().max(500).optional(),
+      /** Honoured for a cancel only: hand unconsumed material back to store. */
+      returnMaterials: returnMaterialsFlag,
     }),
   }),
   wrap(async (req, res) => {
@@ -401,8 +457,81 @@ manufacturingRoutes.post(
         req.params.id as string,
         req.body.status,
         req.body.reason,
+        { returnMaterials: req.body.returnMaterials },
       ),
     });
+  }),
+);
+
+/**
+ * What deleting this order would do. Read-only.
+ *
+ * `production.delete`, not `production.read`: it is the delete confirmation
+ * screen, and it tells you which stores are owed what — not something to show
+ * somebody who cannot act on it.
+ */
+manufacturingRoutes.get(
+  '/orders/:id/removal-preview',
+  requirePermission('production.delete'),
+  wrap(async (req, res) => {
+    res.json({
+      success: true,
+      data: await productionOrdersService.removalPreview(req.params.id as string),
+    });
+  }),
+);
+
+/**
+ * Delete an order that never started, returning its materials.
+ *
+ * Its own permission, separately grantable from `production.cancel` and
+ * `production.archive`, because the three differ in consequence: cancelling
+ * stops a run, archiving tidies it away, and this one moves stock and takes the
+ * order off the books. A reason is required — the response and the audit entry
+ * both record what went back to which store.
+ */
+manufacturingRoutes.delete(
+  '/orders/:id',
+  requirePermission('production.delete'),
+  wrap(async (req, res) => {
+    /*
+     * Reason and options read from the query as well as the body.
+     *
+     * A DELETE carrying a body is legal but not universally delivered — some
+     * proxies and HTTP clients drop it — and a required reason that silently
+     * arrives empty would fail validation for a caller who did send it. Merging
+     * the two sources means `?reason=...` always works, which is also what a
+     * job card scanned at a machine can manage.
+     */
+    const dto = deleteProductionOrderSchema.parse({
+      ...(req.query as Record<string, unknown>),
+      ...(req.body as Record<string, unknown> | undefined),
+    });
+    res.json({
+      success: true,
+      data: await productionOrdersService.remove(req.params.id as string, dto),
+    });
+  }),
+);
+
+/** Out of the working list, record untouched. No reason needed. */
+manufacturingRoutes.post(
+  '/orders/:id/archive',
+  requirePermission('production.archive'),
+  validate({ body: archiveProductionOrderSchema }),
+  wrap(async (req, res) => {
+    res.json({
+      success: true,
+      data: await productionOrdersService.archive(req.params.id as string, req.body),
+    });
+  }),
+);
+
+manufacturingRoutes.post(
+  '/orders/:id/unarchive',
+  requirePermission('production.archive'),
+  wrap(async (req, res) => {
+    res.json({ success: true, data: await productionOrdersService.unarchive(req.params.id as string) });
   }),
 );
 

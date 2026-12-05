@@ -9,6 +9,15 @@ import { availableIn } from './stock-ledger';
 import type { ProductionOrderStatus } from '@prisma/client';
 import { assertCanRead } from '../inventory/warehouse-access';
 import { canCompleteProduction, canStartProduction, enforceGuard } from './production-guards';
+import { requestContext } from '../../shared/context';
+import {
+  cancelOpenMaterialDocuments,
+  outstandingMaterials,
+  reverseMaterialIssues,
+  type ReversalOrder,
+} from './production-order-removal';
+
+const actor = () => requestContext.get()?.userId ?? null;
 
 /**
  * Production orders — a committed decision to make something.
@@ -51,8 +60,67 @@ export const listProductionOrdersSchema = z.object({
   search: z.string().trim().max(120).optional(),
   createdFrom: z.coerce.date().optional(),
   createdTo: z.coerce.date().optional(),
+  /**
+   * The working list hides archived orders. Three states rather than two
+   * because all three are things somebody actually asks for: what is on my
+   * plate (default), everything including the tidied-away (`includeArchived`),
+   * and the archive itself (`archived`), which is the screen you go to in order
+   * to restore something.
+   */
+  includeArchived: z.coerce.boolean().default(false),
+  archived: z.coerce.boolean().optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
+
+/**
+ * Why a reason is required to delete and optional to archive.
+ *
+ * Deleting returns materials to store and takes an order off the books; a large
+ * manufacturer will be asked, at audit, why. Archiving changes nothing about
+ * what happened and is the tidying-up a one-person business does twenty times a
+ * month — demanding a justification for it would be the nagging the whole
+ * design is trying to avoid.
+ */
+/**
+ * A boolean that honours `false`.
+ *
+ * `z.coerce.boolean()` is the convention in this codebase for query flags, and
+ * it is fine for every one of them because they all default to false and are
+ * only ever SENT in order to turn something on. It cannot be used here:
+ * coercion is `Boolean(value)`, so the string `"false"` arrives as `true`, and
+ * a flag that defaults to true would quietly ignore the one value anybody would
+ * bother to send it. Getting this wrong means material silently not returned
+ * to store, which is the kind of silent behaviour that costs a stock count to
+ * find.
+ */
+const honestFlag = (fallback: boolean) =>
+  z
+    .union([z.boolean(), z.string(), z.number()])
+    .optional()
+    .transform((value) => {
+      if (value === undefined || value === '') return fallback;
+      if (typeof value === 'boolean') return value;
+      if (typeof value === 'number') return value !== 0;
+      return !['false', '0', 'no', 'off'].includes(value.trim().toLowerCase());
+    });
+
+export const deleteProductionOrderSchema = z.object({
+  reason: z.string().trim().min(3, 'Say why this order is being deleted').max(500),
+  /**
+   * Defaults to returning materials, because leaving them out of the store
+   * with no order to account for them is never what anybody wants. Set false
+   * only when the stock has already been put back by hand — the response says
+   * what moved either way.
+   */
+  returnMaterials: honestFlag(true),
+});
+
+export const archiveProductionOrderSchema = z.object({
+  reason: z.string().trim().max(500).nullable().optional(),
+});
+
+/** Cancel may return materials too; same flag, same reason it is not coerced. */
+export const returnMaterialsFlag = honestFlag(false);
 
 const orderSelect = {
   id: true, orderNumber: true, status: true, priority: true,
@@ -60,7 +128,12 @@ const orderSelect = {
   startDate: true, expectedCompletionDate: true, actualCompletionDate: true,
   responsibleEmployeeId: true, notes: true, createdAt: true,
   product: { select: { id: true, name: true, unit: true } },
-  bom: { select: { id: true, bomNumber: true, version: true } },
+  bom: { select: { id: true, bomNumber: true, version: true, status: true } },
+  // The version frozen onto the order at creation. Read in preference to
+  // `bom.version` by anything reporting on history: the BOM row is a live
+  // record that may since have been superseded, this one cannot move.
+  bomVersion: true,
+  archivedAt: true,
   productionLine: { select: { id: true, name: true, code: true, status: true } },
   // Scalars, not relations: ProductionOrder holds warehouse ids without a
   // declared relation, and a printed label is not worth a foreign-key
@@ -110,6 +183,11 @@ export const productionOrdersService = {
     return prisma.productionOrder.findMany({
       where: {
         deletedAt: null,
+        ...(dto.archived
+          ? { archivedAt: { not: null } }
+          : dto.includeArchived
+            ? {}
+            : { archivedAt: null }),
         ...(dto.status ? { status: dto.status } : {}),
         ...(dto.productId ? { productId: dto.productId } : {}),
         ...(dto.productionLineId ? { productionLineId: dto.productionLineId } : {}),
@@ -153,6 +231,19 @@ export const productionOrdersService = {
     if (!order) throw new NotFoundError('Production order');
     const start = canStartProduction(order);
     const complete = canCompleteProduction(order);
+    /*
+     * Hints, not the enforcement.
+     *
+     * The UI uses these to decide which buttons to draw; `remove` and `archive`
+     * each re-derive the same answer from the record when actually called, so a
+     * caller that ignores them gets a 409 rather than a deleted run.
+     */
+    const running = order.status === 'IN_PROGRESS' || order.status === 'PAUSED';
+    const started =
+      running ||
+      order.status === 'COMPLETED' ||
+      Number(order.actualQuantity) > 0 ||
+      order.materials.some((m) => Number(m.consumedQuantity) > 0);
     return {
       ...order,
       setupRequired: !order.warehouseId || !order.finishedWarehouseId,
@@ -160,6 +251,11 @@ export const productionOrdersService = {
         start,
         recordOutput: start,
         complete,
+        /** Only an order that never ran may be deleted. */
+        delete: !started,
+        /** Archive is for an order nobody is working on right now. */
+        archive: !running && order.archivedAt === null,
+        unarchive: order.archivedAt !== null,
       },
     };
   },
@@ -187,7 +283,7 @@ export const productionOrdersService = {
     const bom = dto.bomId
       ? await prisma.billOfMaterial.findFirst({
           where: { id: dto.bomId, deletedAt: null },
-          select: { id: true, productId: true, status: true },
+          select: { id: true, productId: true, status: true, version: true, bomNumber: true },
         })
       : await bomService.activeFor(dto.productId);
 
@@ -198,6 +294,24 @@ export const productionOrdersService = {
     }
     if (bom.productId !== dto.productId) {
       throw new ValidationError('That bill of materials is for a different product.');
+    }
+    /*
+     * An archived recipe is history, not a choice.
+     *
+     * Checked here rather than left to the UI hiding it: this is the server-side
+     * half of what archiving means, and without it the recipe stays selectable
+     * by anyone who kept the id — a stale browser tab is enough. The message
+     * names the remedy, because "that recipe is archived" on its own leaves
+     * somebody stuck in front of a product they need to make.
+     */
+    if (bom.status === 'ARCHIVED') {
+      const current = await bomService.activeFor(dto.productId);
+      throw new ValidationError(
+        `${bom.bomNumber} (v${bom.version}) is archived and cannot be used for a new order. ` +
+          (current
+            ? `Use the current recipe ${current.bomNumber} (v${current.version}) instead.`
+            : `Restore it, or activate a recipe for ${product.name}, first.`),
+      );
     }
 
     const requirements = await bomService.requirementsFor(bom.id, dto.plannedQuantity);
@@ -211,6 +325,7 @@ export const productionOrdersService = {
           planId: dto.planId ?? null,
           productId: dto.productId,
           bomId: bom.id,
+          bomVersion: bom.version,
           plannedQuantity: dto.plannedQuantity,
           productionLineId: dto.productionLineId ?? null,
           warehouseId: dto.warehouseId ?? null,
@@ -381,8 +496,25 @@ export const productionOrdersService = {
     };
   },
 
-  /** Move an order along, refusing anything the lifecycle does not allow. */
-  async transition(id: string, to: ProductionOrderStatus, reason?: string) {
+  /**
+   * Move an order along, refusing anything the lifecycle does not allow.
+   *
+   * `returnMaterials` is honoured only for a cancel, and it is the answer to the
+   * complaint that follows deletion: a run that HAS started cannot be deleted,
+   * so it gets cancelled — and cancelling it used to leave whatever was issued
+   * sitting on the line, out of the store, against an order nobody will ever
+   * finish. Opt in and the unconsumed material goes back where it came from, by
+   * the same reversal the delete path uses. Not the default, because a cancelled
+   * run is often cancelled with material genuinely still at the machine, and
+   * booking it back into a store it is not physically in would be a lie the
+   * stock count later has to unpick.
+   */
+  async transition(
+    id: string,
+    to: ProductionOrderStatus,
+    reason?: string,
+    options: { returnMaterials?: boolean } = {},
+  ) {
     /*
      * Approving, starting, completing and cancelling share one endpoint, and
      * the route guard is ANY-of — so without this check somebody trusted only
@@ -417,16 +549,44 @@ export const productionOrdersService = {
     if (to === 'IN_PROGRESS') enforceGuard(canStartProduction(order));
     if (to === 'COMPLETED') enforceGuard(canCompleteProduction(order));
 
-    const updated = await prisma.productionOrder.update({
-      where: { id },
-      data: {
-        status: to,
-        ...(to === 'IN_PROGRESS' && !order.status.startsWith('PAUSED')
-          ? { startDate: new Date() }
-          : {}),
-        ...(to === 'COMPLETED' ? { actualCompletionDate: new Date() } : {}),
-      },
-      select: orderSelect,
+    const returnMaterials = to === 'CANCELLED' && options.returnMaterials === true;
+    const { updated, reversal } = await prisma.$transaction(async (tx) => {
+      const row = await tx.productionOrder.update({
+        where: { id },
+        data: {
+          status: to,
+          ...(to === 'IN_PROGRESS' && !order.status.startsWith('PAUSED')
+            ? { startDate: new Date() }
+            : {}),
+          ...(to === 'COMPLETED' ? { actualCompletionDate: new Date() } : {}),
+        },
+        select: orderSelect,
+      });
+      if (!returnMaterials) return { updated: row, reversal: null };
+
+      // Re-read inside the transaction: the reversal needs the material rows
+      // and the ids of its own documents, and both have to be the state the
+      // cancel is committing against.
+      const full = await tx.productionOrder.findFirstOrThrow({
+        where: { id },
+        select: {
+          id: true, organizationId: true, orderNumber: true, warehouseId: true,
+          materials: {
+            select: {
+              id: true, variantId: true, issuedQuantity: true,
+              consumedQuantity: true, receivedQuantity: true,
+              variant: { select: { sku: true } },
+            },
+          },
+        },
+      });
+      const result = await reverseMaterialIssues(
+        tx,
+        full,
+        `Production order ${full.orderNumber} cancelled: ${reason ?? 'no reason given'}`,
+      );
+      await cancelOpenMaterialDocuments(tx, id);
+      return { updated: row, reversal: result };
     });
 
     await auditService
@@ -435,13 +595,375 @@ export const productionOrdersService = {
         entityType: 'PRODUCTION_ORDER',
         entityId: id,
         before: { status: order.status },
-        after: { status: to },
+        after: {
+          status: to,
+          ...(reversal
+            ? {
+                materialsReturned: reversal.totalQuantity,
+                returnDocuments: reversal.returnNumbers,
+              }
+            : {}),
+        },
         reason: reason ?? null,
       })
       .catch(() => {});
-    return updated;
+    return reversal
+      ? {
+          ...updated,
+          materialsReturned: reversal.totalQuantity,
+          returns: reversal.returnNumbers,
+        }
+      : updated;
+  },
+
+  /**
+   * What deleting this order would do, without doing any of it.
+   *
+   * The screen somebody reads before agreeing: whether the order may be deleted
+   * at all, and exactly which material goes back to which store. A GET, so
+   * looking never moves stock — the same reasoning as the procurement
+   * recommendations endpoint.
+   */
+  async removalPreview(id: string) {
+    const order = await loadForRemoval(id);
+    const blocked = startedEvidence(order);
+    const { lines, unattributed } = await prisma.$transaction((tx) =>
+      outstandingMaterials(tx, toReversalOrder(order)),
+    );
+
+    const variants = lines.length
+      ? await prisma.productVariant.findMany({
+          where: { id: { in: [...new Set(lines.map((l) => l.variantId))] } },
+          select: { id: true, sku: true, product: { select: { name: true, unit: true } } },
+        })
+      : [];
+    const warehouses = lines.length
+      ? await prisma.warehouse.findMany({
+          where: { id: { in: [...new Set(lines.map((l) => l.warehouseId))] } },
+          select: { id: true, name: true, code: true },
+        })
+      : [];
+
+    return {
+      productionOrderId: order.id,
+      orderNumber: order.orderNumber,
+      status: order.status,
+      archivedAt: order.archivedAt,
+      canDelete: blocked === null,
+      /** Why not, and what to do instead. Null when deletion is allowed. */
+      blockedReason: blocked,
+      /** Archive is the answer whenever delete is refused. */
+      canArchive: order.status !== 'IN_PROGRESS' && order.status !== 'PAUSED',
+      returns: lines.map((line) => ({
+        ...line,
+        warehouse: warehouses.find((w) => w.id === line.warehouseId) ?? null,
+        sku: variants.find((v) => v.id === line.variantId)?.sku ?? null,
+        name: variants.find((v) => v.id === line.variantId)?.product.name ?? null,
+        unit: variants.find((v) => v.id === line.variantId)?.product.unit ?? null,
+      })),
+      /** Issued with no movement to say from where; blocks an automatic return. */
+      unattributed,
+    };
+  },
+
+  /**
+   * Delete an order that has not started, giving its materials back.
+   *
+   * ### "Has not started" is decided here, from the record
+   *
+   * Not from the status alone, and certainly not from whichever button the UI
+   * chose to show. An order has started if its status says so, if any output
+   * was recorded against it, if any material was consumed, or if a batch or an
+   * inspection exists for it — any one of those is a fact about the world that
+   * deleting the order would make inexplicable. A cancelled order that never
+   * ran has none of them, and may go.
+   *
+   * ### Why the deletion is soft
+   *
+   * The `StockMovement` rows this order caused reference it by id, including
+   * the returns written a few lines below. Removing the row would orphan them
+   * and leave an inventory movement nobody could trace to a cause, which is
+   * exactly what the ledger exists to prevent — and the cascade would also take
+   * the consumption, output and costing history with it. So the row stays,
+   * carrying who removed it and why, and every read filters it out. To the
+   * person who asked, it is gone.
+   *
+   * ### Idempotent
+   *
+   * A repeat of the same request returns the same answer instead of a 404: a
+   * double-tapped button, or a retried request, must not read as a failure. The
+   * material reversal is independently idempotent — once reversed, the net
+   * displacement is zero and nothing moves.
+   */
+  async remove(id: string, dto: z.infer<typeof deleteProductionOrderSchema>) {
+    const existing = await prisma.productionOrder.findFirst({
+      where: { id },
+      select: { id: true, orderNumber: true, deletedAt: true, planId: true },
+    });
+    if (!existing) throw new NotFoundError('Production order');
+    if (existing.deletedAt) {
+      return {
+        deleted: true as const,
+        alreadyDeleted: true as const,
+        orderNumber: existing.orderNumber,
+        returns: [] as string[],
+        returnedQuantity: 0,
+        cancelledDocuments: { requisitions: 0, issues: 0, returns: 0 },
+      };
+    }
+
+    const order = await loadForRemoval(id);
+    const blocked = startedEvidence(order);
+    if (blocked) throw new ConflictError(blocked);
+
+    const result = await prisma.$transaction(async (tx) => {
+      const reversal = dto.returnMaterials
+        ? await reverseMaterialIssues(
+            tx,
+            toReversalOrder(order),
+            `Production order ${order.orderNumber} deleted: ${dto.reason}`,
+          )
+        : { returnIds: [], returnNumbers: [], lines: [], totalQuantity: 0 };
+
+      /*
+       * Refuse rather than strand the stock.
+       *
+       * Opting out of the return is for the case where somebody has already put
+       * the material back by hand. If material is still out and they asked not
+       * to return it, the order would disappear and the stock would have no
+       * reason to be missing — so say so instead, and name the two ways out.
+       */
+      if (!dto.returnMaterials) {
+        const { lines } = await outstandingMaterials(tx, toReversalOrder(order));
+        if (lines.length > 0) {
+          const total = lines.reduce((sum, line) => sum + line.quantity, 0);
+          throw new ValidationError(
+            `${order.orderNumber} still has ${round3(total)} of material out of store. ` +
+              'Delete it with materials returned, or record the return yourself first — ' +
+              'deleting it now would leave that stock unaccounted for.',
+          );
+        }
+      }
+
+      const cancelledDocuments = await cancelOpenMaterialDocuments(tx, id);
+
+      await tx.productionOrder.update({
+        where: { id },
+        data: {
+          deletedAt: new Date(),
+          deletedByUserId: actor(),
+          deletionReason: dto.reason,
+        },
+      });
+
+      /*
+       * A plan whose only order has gone should be raisable again.
+       *
+       * `raiseOrder` moves an APPROVED plan to IN_PROGRESS and then refuses any
+       * status but APPROVED or IN_PROGRESS, so a plan left IN_PROGRESS with no
+       * surviving order is a dead end: it cannot be raised again and it cannot
+       * be re-approved. Standing it back down to APPROVED is the state it was
+       * in before the order existed, which is the whole point of unwinding one.
+       */
+      if (order.planId) {
+        const remaining = await tx.productionOrder.count({
+          where: { planId: order.planId, deletedAt: null, id: { not: id } },
+        });
+        if (remaining === 0) {
+          await tx.productionPlan.updateMany({
+            where: { id: order.planId, status: 'IN_PROGRESS' },
+            data: { status: 'APPROVED' },
+          });
+        }
+      }
+
+      return { reversal, cancelledDocuments };
+    });
+
+    await auditService
+      .record({
+        action: 'production_order.deleted',
+        entityType: 'PRODUCTION_ORDER',
+        entityId: id,
+        before: {
+          orderNumber: order.orderNumber,
+          status: order.status,
+          plannedQuantity: String(order.plannedQuantity),
+          bom: order.bom?.bomNumber ?? null,
+          bomVersion: order.bomVersion,
+        },
+        after: {
+          deleted: true,
+          materialsReturned: result.reversal.totalQuantity,
+          returnDocuments: result.reversal.returnNumbers,
+          cancelledDocuments: result.cancelledDocuments,
+        },
+        reason: dto.reason,
+      })
+      .catch(() => {});
+
+    return {
+      deleted: true as const,
+      alreadyDeleted: false as const,
+      orderNumber: order.orderNumber,
+      returns: result.reversal.returnNumbers,
+      returnedQuantity: result.reversal.totalQuantity,
+      cancelledDocuments: result.cancelledDocuments,
+    };
+  },
+
+  /**
+   * Take a finished or abandoned order out of the working list.
+   *
+   * Nothing about what happened changes: the output, the consumption, the cost
+   * and the stock movements all stay exactly as they are, and the order is
+   * still readable and still reportable. This is the tidying-up that keeps a
+   * production list usable after a few hundred runs, which is why it needs no
+   * reason and returns no materials.
+   *
+   * Refused for a run that is actually going on. Hiding a job in progress from
+   * the list people work off is how a run gets forgotten with material sitting
+   * on the line — pause or cancel it first, which is a decision somebody makes
+   * knowingly.
+   */
+  async archive(id: string, dto: z.infer<typeof archiveProductionOrderSchema> = {}) {
+    const order = await prisma.productionOrder.findFirst({
+      where: { id, deletedAt: null },
+      select: { id: true, orderNumber: true, status: true, archivedAt: true },
+    });
+    if (!order) throw new NotFoundError('Production order');
+    if (order.archivedAt) return { ...(await this.get(id)), alreadyArchived: true as const };
+    if (order.status === 'IN_PROGRESS' || order.status === 'PAUSED') {
+      throw new ConflictError(
+        `${order.orderNumber} is still running. Complete or cancel it before archiving — ` +
+          'an order taken off the working list while material is on the line is one nobody comes back to.',
+      );
+    }
+
+    await prisma.productionOrder.update({
+      where: { id },
+      data: { archivedAt: new Date(), archivedByUserId: actor() },
+    });
+    await auditService
+      .record({
+        action: 'production_order.archived',
+        entityType: 'PRODUCTION_ORDER',
+        entityId: id,
+        before: { archived: false },
+        after: { archived: true, orderNumber: order.orderNumber, status: order.status },
+        reason: dto.reason ?? null,
+      })
+      .catch(() => {});
+    return { ...(await this.get(id)), alreadyArchived: false as const };
+  },
+
+  /** Put an archived order back on the working list. */
+  async unarchive(id: string) {
+    const order = await prisma.productionOrder.findFirst({
+      where: { id, deletedAt: null },
+      select: { id: true, orderNumber: true, archivedAt: true },
+    });
+    if (!order) throw new NotFoundError('Production order');
+    if (!order.archivedAt) return this.get(id);
+
+    await prisma.productionOrder.update({
+      where: { id },
+      data: { archivedAt: null, archivedByUserId: null },
+    });
+    await auditService
+      .record({
+        action: 'production_order.unarchived',
+        entityType: 'PRODUCTION_ORDER',
+        entityId: id,
+        before: { archived: true },
+        after: { archived: false, orderNumber: order.orderNumber },
+      })
+      .catch(() => {});
+    return this.get(id);
   },
 };
+
+/**
+ * Everything the delete path needs to decide, in one read.
+ *
+ * Including the evidence of a start, because that decision must not depend on
+ * a second query that could see a different moment.
+ */
+async function loadForRemoval(id: string) {
+  const order = await prisma.productionOrder.findFirst({
+    where: { id, deletedAt: null },
+    select: {
+      id: true, organizationId: true, orderNumber: true, status: true,
+      planId: true, warehouseId: true, plannedQuantity: true, actualQuantity: true,
+      archivedAt: true, bomVersion: true,
+      bom: { select: { bomNumber: true, version: true } },
+      materials: {
+        select: {
+          id: true, variantId: true, issuedQuantity: true,
+          consumedQuantity: true, receivedQuantity: true,
+          variant: { select: { sku: true } },
+        },
+      },
+      _count: { select: { outputs: true, batches: true, inspections: true } },
+    },
+  });
+  if (!order) throw new NotFoundError('Production order');
+  return order;
+}
+
+type RemovalCandidate = Awaited<ReturnType<typeof loadForRemoval>>;
+
+const toReversalOrder = (order: RemovalCandidate): ReversalOrder => ({
+  id: order.id,
+  organizationId: order.organizationId,
+  orderNumber: order.orderNumber,
+  warehouseId: order.warehouseId,
+  materials: order.materials,
+});
+
+/**
+ * Has this run begun, in any sense that matters?
+ *
+ * Returns the message explaining why it cannot be deleted, or null if it can.
+ * Deliberately a list of independent facts rather than a status check: the
+ * status is the intention, and these are the traces a run leaves behind. Any
+ * one of them means deleting the order would leave something — a batch, an
+ * inspection, consumed material — pointing at a run that officially never
+ * happened.
+ *
+ * `startDate` is NOT evidence. It is set when an order is raised from a plan,
+ * as the date production is *meant* to begin, so treating it as proof of a
+ * start would block deleting exactly the orders most likely to be raised in
+ * error.
+ */
+function startedEvidence(order: RemovalCandidate): string | null {
+  const remedy =
+    `Cancel it instead, and archive it once it is closed — deleting a run that has begun ` +
+    `would leave its output, batches or consumption pointing at an order that no longer exists.`;
+
+  if (order.status === 'IN_PROGRESS' || order.status === 'PAUSED') {
+    return `${order.orderNumber} is in progress. ${remedy}`;
+  }
+  if (order.status === 'COMPLETED') {
+    return `${order.orderNumber} is completed. ${remedy}`;
+  }
+  if (Number(order.actualQuantity) > 0) {
+    return `${order.orderNumber} has ${Number(order.actualQuantity)} units of output recorded. ${remedy}`;
+  }
+  if (order._count.outputs > 0) {
+    return `${order.orderNumber} has production output recorded against it. ${remedy}`;
+  }
+  if (order.materials.some((m) => Number(m.consumedQuantity) > 0)) {
+    return `${order.orderNumber} has material consumed against it. ${remedy}`;
+  }
+  if (order._count.batches > 0) {
+    return `${order.orderNumber} has batches raised against it. ${remedy}`;
+  }
+  if (order._count.inspections > 0) {
+    return `${order.orderNumber} has quality inspections against it. ${remedy}`;
+  }
+  return null;
+}
 
 const round3 = (n: number) => Math.round(n * 1000) / 1000;
 

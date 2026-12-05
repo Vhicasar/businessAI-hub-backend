@@ -37,12 +37,21 @@ export const PERMISSION_MODULES = {
    * be able to pass their own quality inspection.
    */
   manufacturing: ['read', 'manage_settings'],
-  bom: ['read', 'create', 'update', 'delete', 'activate'],
+  // `archive` is separate from `delete`: taking a recipe out of circulation is
+  // a routine production decision, while removing the row is a data decision
+  // that can only be made before anything was ever made to it.
+  bom: ['read', 'create', 'update', 'delete', 'activate', 'archive'],
   production: [
     'read', 'plan', 'create', 'approve', 'start', 'complete', 'cancel',
     // Issuing material and recording what came off the line are separate
     // rights from deciding a run should happen at all.
     'issue_material', 'record_output',
+    // Three different acts, three rights, because the consequences differ.
+    // `cancel` stops a run and leaves it on the books. `archive` tidies a
+    // finished or abandoned one out of the working list. `delete` removes an
+    // order that never started AND hands its materials back to the store —
+    // a stock movement, which is why it is not merely a stronger `cancel`.
+    'archive', 'delete',
   ],
   material_request: ['view', 'create', 'submit', 'approve', 'reject'],
   material_issue: ['view', 'pick', 'issue', 'receive', 'report_discrepancy'],
@@ -226,7 +235,20 @@ export const SYSTEM_ROLE_TEMPLATES: Record<string, { description: string; permis
     description: 'Plans and runs production; sees what it costs and where it went wrong',
     permissions: [
       'dashboard.view',
-      ...keysFor('manufacturing', 'bom', 'production', 'material_request'),
+      /*
+       * Everything in production except deleting records.
+       *
+       * A production manager can already cancel a run and archive it, which
+       * settles every operational need. `production.delete` also returns
+       * materials to store and removes the order from the books, so it is left
+       * to the Manufacturing Admin and the owner — and granted to a manager
+       * deliberately, through a custom role, where a business wants that.
+       * `bom.delete` is kept for the same reason: a recipe nothing was ever
+       * made to is still a record somebody wrote.
+       */
+      ...keysFor('manufacturing', 'bom', 'production', 'material_request').filter(
+        (key) => key !== 'production.delete' && key !== 'bom.delete',
+      ),
       'material_issue.view', 'material_issue.receive', 'material_issue.report_discrepancy',
       'material_return.create', 'material_return.view',
       ...keysFor('finished_goods_receipt').filter((key) => !key.endsWith('.receive')),
